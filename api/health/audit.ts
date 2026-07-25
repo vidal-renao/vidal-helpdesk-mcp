@@ -69,7 +69,6 @@ async function runHealthChecks(env: ReturnType<typeof getRuntimeEnv>) {
     schema: SUPABASE_SCHEMA,
     organizationId: env.MCP_ORGANIZATION_ID ? "set" : "missing",
     emailEnabled: env.AUDIT_EMAIL_ENABLED,
-    dedupeMinutes: env.AUDIT_EMAIL_DEDUPE_MINUTES,
   };
 }
 

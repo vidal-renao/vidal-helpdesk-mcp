@@ -44,13 +44,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       message,
     });
     res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        error: message,
-        requestId,
-        stack: error instanceof Error ? error.stack : null,
-      })
-    );
+    res.end(JSON.stringify({ error: message, requestId }));
   }
 }
 

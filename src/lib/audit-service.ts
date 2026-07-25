@@ -1,18 +1,15 @@
 import { Resend } from "resend";
 
-import { auditRunsTable, buildAuditFingerprint, findRecentAuditRun, formatSupabaseError } from "./audit-runs.js";
+import { buildAuditFingerprint, claimAuditRunSlot, getUtcDayPeriod, markAuditRunFailed, markAuditRunSent } from "./audit-runs.js";
 import { auditTemplate } from "./audit-template.js";
 import { getRuntimeEnv } from "./env.js";
 import { logError, logInfo } from "./logger.js";
-import { getDomainSchema, getPublicSchema, SUPABASE_SCHEMA } from "./supabase.js";
+import { buildSlaAuditReport, type SlaAuditReport } from "./sla-audit.js";
+
+const REPORT_TYPE = "sla_daily_audit";
 
 type AuditServiceOptions = {
   requestId: string;
-};
-
-type OrganizationRow = {
-  name: string | null;
-  slug: string | null;
 };
 
 export type AuditCronPayload = {
@@ -20,22 +17,19 @@ export type AuditCronPayload = {
   generatedAt: string;
   organizationId: string;
   organizationName: string | null;
-  organizationSlug: string | null;
   recipient: string;
   stats: {
     compliance: number;
     totalTickets: number;
-    vipBreaches: number;
+    companyCount: number;
+    vipRiskCount: number;
   };
   auditRun: {
-    schema: string;
-    fingerprint: string;
-    overallSeverity: string;
-    findingsCount: number;
-    persisted: boolean;
-    error: string | null;
+    id: string | null;
+    claimed: boolean;
+    skippedReason: string | null;
   };
-  html: string;
+  html: string | null;
   emailSent: boolean;
   emailSkippedReason: string | null;
   emailError: string | null;
@@ -53,6 +47,8 @@ export class AuditService {
       throw new Error("MCP_ORGANIZATION_ID is not configured");
     }
 
+    const recipient = (env.AUDIT_RECIPIENT_EMAIL || "htcpacoxo31@gmail.com").trim().toLowerCase();
+
     logInfo({
       requestId,
       organizationId,
@@ -63,212 +59,133 @@ export class AuditService {
       message: "Audit cron started",
     });
 
-    const metrics = await this.loadAuditMetrics(requestId, organizationId);
-    const total = metrics.totalTickets;
-    const compliant = metrics.compliantTickets;
-    const vip = metrics.vipBreaches;
-    const findingsCount = Math.max(total - compliant, 0);
-    const compliance = calculateCompliance(total, compliant);
-    const html = auditTemplate({
-      compliance,
-      totalTickets: total,
-      vipBreaches: vip,
-    });
+    if (!env.AUDIT_EMAIL_ENABLED) {
+      logInfo({
+        requestId,
+        organizationId,
+        workflow: "audit-cron",
+        httpStatus: 200,
+        supabaseErrorCode: null,
+        resendErrorCode: null,
+        message: "Audit cron skipped: email delivery disabled",
+      });
 
-    const recipient = "htcpacoxo31@gmail.com".trim().toLowerCase();
-    const subject = `Vidal Audit: ${compliance}% SLA Compliance - ${new Date().toLocaleDateString()}`;
-    const from = env.RESEND_FROM_EMAIL?.trim() || "onboarding@resend.dev";
-    const overallSeverity = vip > 0 ? "critical" : compliance < 100 ? "warning" : "info";
+      return emptyPayload(organizationId, recipient, "disabled");
+    }
 
-    const fingerprint = buildAuditFingerprint([
-      organizationId,
-      compliance,
-      total,
-      compliant,
-      vip,
-      overallSeverity,
-      findingsCount,
-    ]);
-    const duplicate = await this.findDuplicateAuditRun({
-      requestId,
-      organizationId,
-      fingerprint,
-      dedupeMinutes: env.AUDIT_EMAIL_DEDUPE_MINUTES,
-    });
-    const email = await this.deliverAuditEmail({
-      requestId,
-      organizationId,
-      enabled: env.AUDIT_EMAIL_ENABLED,
-      duplicate,
-      apiKey: env.RESEND_API_KEY,
-      from,
-      to: recipient,
-      subject,
-      html,
-    });
+    const period = getUtcDayPeriod();
+    const claim = await claimAuditRunSlot({ organizationId, reportType: REPORT_TYPE, period, recipient });
 
-    const payload = {
-      compliance,
-      totalTickets: total,
-      compliantTickets: compliant,
-      vipBreaches: vip,
-      recipient,
-      emailSent: email.sent,
-      emailSkippedReason: email.skippedReason,
-      emailError: email.error,
-      organizationName: metrics.organization?.name ?? null,
-      organizationSlug: metrics.organization?.slug ?? null,
-    };
-    let auditRunPersisted = true;
-    let auditRunPersistError: string | null = null;
-    const { error: auditRunError } = await auditRunsTable().insert({
-      organization_id: organizationId,
-      fingerprint,
-      overall_severity: overallSeverity,
-      findings_count: findingsCount,
-      payload,
-    });
+    if (!claim.claimed) {
+      logInfo({
+        requestId,
+        organizationId,
+        workflow: "audit-cron",
+        httpStatus: 200,
+        supabaseErrorCode: null,
+        resendErrorCode: null,
+        message: `Audit cron skipped: ${claim.reason}`,
+      });
 
-    if (auditRunError) {
-      const auditRunMeta = formatSupabaseError(auditRunError);
-      const code = auditRunError.code ?? null;
-      auditRunPersisted = false;
-      auditRunPersistError = auditRunMeta?.message ?? "unknown error";
+      return emptyPayload(organizationId, recipient, claim.reason);
+    }
+
+    try {
+      const report = await buildSlaAuditReport(organizationId, new Date(), period);
+      const html = auditTemplate(report);
+      const subject = `VIDAL Daily SLA Report: ${report.compliance_percentage}% compliance - ${new Date().toLocaleDateString("en-CH")}`;
+      const from = env.RESEND_FROM_EMAIL?.trim() || "onboarding@resend.dev";
+
+      const email = await this.deliverAuditEmail({
+        requestId,
+        organizationId,
+        apiKey: env.RESEND_API_KEY,
+        from,
+        to: recipient,
+        subject,
+        html,
+      });
+
+      const overallSeverity = report.vip_risk_count > 0 ? "critical" : report.compliance_percentage < 100 ? "warning" : "info";
+      const findingsCount = report.active_ticket_count - report.tickets.filter((t) => t.sla_status === "compliant").length;
+      const fingerprint = buildAuditFingerprint([
+        organizationId,
+        report.compliance_percentage,
+        report.active_ticket_count,
+        report.vip_risk_count,
+        overallSeverity,
+      ]);
+
+      if (email.sent) {
+        const providerMessageId = extractMessageId(email.data);
+        await markAuditRunSent(claim.id, {
+          fingerprint,
+          overallSeverity,
+          findingsCount,
+          payload: report as unknown as Record<string, unknown>,
+          providerMessageId,
+        });
+      } else {
+        await markAuditRunFailed(claim.id, email.error ?? "email not sent");
+      }
+
+      logInfo({
+        requestId,
+        organizationId,
+        workflow: "audit-cron",
+        httpStatus: 200,
+        supabaseErrorCode: null,
+        resendErrorCode: null,
+        message: "Audit cron completed",
+        durationMs: Date.now() - startedAt,
+        emailSent: email.sent,
+      });
+
+      return {
+        success: true,
+        generatedAt: report.generated_at,
+        organizationId,
+        organizationName: report.organization_name,
+        recipient,
+        stats: {
+          compliance: report.compliance_percentage,
+          totalTickets: report.active_ticket_count,
+          companyCount: report.company_count,
+          vipRiskCount: report.vip_risk_count,
+        },
+        auditRun: { id: claim.id, claimed: true, skippedReason: null },
+        html,
+        emailSent: email.sent,
+        emailSkippedReason: email.sent ? null : "send_failed",
+        emailError: email.error,
+        emailErrorDetail: email.errorDetail,
+        emailData: email.data,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown audit error";
+      await markAuditRunFailed(claim.id, message).catch(() => undefined);
       logError({
         requestId,
         organizationId,
         workflow: "audit-cron",
         httpStatus: 500,
-        supabaseErrorCode: code,
+        supabaseErrorCode: null,
         resendErrorCode: null,
-        message: `Supabase audit_runs insert failed: ${auditRunPersistError}`,
+        message,
       });
+      throw error;
     }
-
-    logInfo({
-      requestId,
-      organizationId,
-      workflow: "audit-cron",
-      httpStatus: 200,
-      supabaseErrorCode: null,
-      resendErrorCode: null,
-      message: "Audit cron completed",
-      durationMs: Date.now() - startedAt,
-      emailSent: email.sent,
-      auditRunPersisted,
-    });
-
-    return {
-      success: true,
-      generatedAt: new Date().toISOString(),
-      organizationId,
-      organizationName: metrics.organization?.name ?? null,
-      organizationSlug: metrics.organization?.slug ?? null,
-      recipient,
-      stats: {
-        compliance,
-        totalTickets: total,
-        vipBreaches: vip,
-      },
-      auditRun: {
-        schema: SUPABASE_SCHEMA,
-        fingerprint,
-        overallSeverity,
-        findingsCount,
-        persisted: auditRunPersisted,
-        error: auditRunPersistError,
-      },
-      html,
-      emailSent: email.sent,
-      emailSkippedReason: email.skippedReason,
-      emailError: email.error,
-      emailErrorDetail: email.errorDetail,
-      emailData: email.data,
-    };
-  }
-
-  private static async loadAuditMetrics(requestId: string, organizationId: string) {
-    const domainSchema = getDomainSchema();
-    const publicSchema = getPublicSchema();
-    const activeStatuses = ["open", "in_progress", "pending_customer", "pending_third_party"];
-
-    const [
-      { count: totalTickets, error: totalTicketsError },
-      { count: compliantTickets, error: compliantTicketsError },
-      { count: vipBreaches, error: vipBreachesError },
-      { data: organization, error: organizationError },
-    ] = await Promise.all([
-      domainSchema
-        .from("tickets")
-        .select("id", { count: "exact", head: true })
-        .eq("organization_id", organizationId)
-        .in("status", activeStatuses),
-      domainSchema
-        .from("tickets")
-        .select("id", { count: "exact", head: true })
-        .eq("organization_id", organizationId)
-        .in("status", activeStatuses)
-        .eq("sla_breached", false),
-      domainSchema
-        .from("tickets")
-        .select("id", { count: "exact", head: true })
-        .eq("organization_id", organizationId)
-        .in("status", activeStatuses)
-        .in("priority", ["high", "critical"]),
-      publicSchema
-        .from("organizations")
-        .select("name, slug")
-        .eq("id", organizationId)
-        .maybeSingle<OrganizationRow>(),
-    ]);
-
-    if (totalTicketsError) {
-      this.logSupabaseError(requestId, organizationId, "Supabase total tickets query failed", totalTicketsError);
-      throw new Error(`Supabase total tickets query failed: ${totalTicketsError.message}`);
-    }
-
-    if (compliantTicketsError) {
-      this.logSupabaseError(requestId, organizationId, "Supabase compliant tickets query failed", compliantTicketsError);
-      throw new Error(`Supabase compliant tickets query failed: ${compliantTicketsError.message}`);
-    }
-
-    if (vipBreachesError) {
-      this.logSupabaseError(requestId, organizationId, "Supabase VIP breaches query failed", vipBreachesError);
-      throw new Error(`Supabase VIP breaches query failed: ${vipBreachesError.message}`);
-    }
-
-    if (organizationError) {
-      this.logSupabaseError(requestId, organizationId, "Supabase organization query failed", organizationError);
-      throw new Error(`Supabase organization query failed: ${organizationError.message}`);
-    }
-
-    return {
-      totalTickets: totalTickets ?? 0,
-      compliantTickets: compliantTickets ?? 0,
-      vipBreaches: vipBreaches ?? 0,
-      organization,
-    };
   }
 
   private static async deliverAuditEmail(input: {
     requestId: string;
     organizationId: string;
-    enabled: boolean;
-    duplicate: boolean;
     apiKey: string | undefined;
     from: string;
     to: string;
     subject: string;
     html: string;
   }) {
-    if (!input.enabled) {
-      return { sent: false, skippedReason: "disabled", error: null, errorDetail: null, data: null };
-    }
-
-    if (input.duplicate) {
-      return { sent: false, skippedReason: "duplicate_recent_audit", error: null, errorDetail: null, data: null };
-    }
-
     try {
       if (!input.apiKey) {
         throw new Error("RESEND_API_KEY is not configured");
@@ -293,10 +210,10 @@ export class AuditService {
           resendErrorCode: code,
           message: `Resend audit email failed: ${error.message}`,
         });
-        return { sent: false, skippedReason: null, error: error.message, errorDetail: error, data };
+        return { sent: false, error: error.message, errorDetail: error, data };
       }
 
-      return { sent: true, skippedReason: null, error: null, errorDetail: null, data };
+      return { sent: true, error: null, errorDetail: null, data };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown email error";
       logError({
@@ -308,59 +225,34 @@ export class AuditService {
         resendErrorCode: getResendErrorCode(error),
         message: `Resend audit email failed: ${message}`,
       });
-      return { sent: false, skippedReason: null, error: message, errorDetail: error, data: null };
+      return { sent: false, error: message, errorDetail: error, data: null };
     }
-  }
-
-  private static async findDuplicateAuditRun(input: {
-    requestId: string;
-    organizationId: string;
-    fingerprint: string;
-    dedupeMinutes: number;
-  }): Promise<boolean> {
-    if (input.dedupeMinutes <= 0) {
-      return false;
-    }
-
-    const since = new Date(Date.now() - input.dedupeMinutes * 60_000).toISOString();
-    const { data, error } = await findRecentAuditRun(input.fingerprint, since);
-
-    if (error) {
-      logError({
-        requestId: input.requestId,
-        organizationId: input.organizationId,
-        workflow: "audit-cron",
-        httpStatus: null,
-        supabaseErrorCode: error.code ?? null,
-        resendErrorCode: null,
-        message: `Supabase audit_runs duplicate check failed: ${error.message}`,
-      });
-      return false;
-    }
-
-    return Boolean(data);
-  }
-
-  private static logSupabaseError(
-    requestId: string,
-    organizationId: string,
-    message: string,
-    error: { code?: string | null; message: string }
-  ) {
-    logError({
-      requestId,
-      organizationId,
-      workflow: "audit-cron",
-      httpStatus: 500,
-      supabaseErrorCode: error.code ?? null,
-      resendErrorCode: null,
-      message: `${message}: ${error.message}`,
-    });
   }
 }
 
-export function calculateCompliance(totalTickets: number, compliantTickets: number): number {
-  return totalTickets > 0 ? Number(((compliantTickets / totalTickets) * 100).toFixed(2)) : 100;
+function emptyPayload(organizationId: string, recipient: string, skippedReason: string): AuditCronPayload {
+  return {
+    success: true,
+    generatedAt: new Date().toISOString(),
+    organizationId,
+    organizationName: null,
+    recipient,
+    stats: { compliance: 0, totalTickets: 0, companyCount: 0, vipRiskCount: 0 },
+    auditRun: { id: null, claimed: false, skippedReason },
+    html: null,
+    emailSent: false,
+    emailSkippedReason: skippedReason,
+    emailError: null,
+    emailErrorDetail: null,
+    emailData: null,
+  };
+}
+
+function extractMessageId(data: unknown): string | null {
+  if (typeof data === "object" && data !== null && "id" in data && typeof data.id === "string") {
+    return data.id;
+  }
+  return null;
 }
 
 function getResendErrorCode(error: unknown): string | null {
@@ -370,3 +262,5 @@ function getResendErrorCode(error: unknown): string | null {
 
   return null;
 }
+
+export type { SlaAuditReport };

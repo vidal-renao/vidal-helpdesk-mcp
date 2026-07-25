@@ -60,7 +60,6 @@ describe("api/health/audit", () => {
       schema: "public",
       organizationId: "set",
       emailEnabled: true,
-      dedupeMinutes: 120,
     });
   });
 
